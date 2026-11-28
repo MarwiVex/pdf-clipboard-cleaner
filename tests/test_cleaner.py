@@ -94,6 +94,65 @@ class TestPdfClipboardCleaner(unittest.TestCase):
         self.assertFalse(changed)
         self.assertEqual(cleaned, raw)
 
+    def test_mojibake_repair_and_corrupted_header_removal(self) -> None:
+        raw = (
+            "BoletÃn TÃ©cnico de IngenierÃa | PÃ¡g. 12 de 45\n"
+            "CAPÃ TULO 4 â€” SISTEMAS\n"
+            "Los modelos â€œhÃbridosâ€ operan con alta e\ufb01ciencia."
+        )
+        cleaned, changed = clean_pdf_text(raw)
+        self.assertTrue(changed)
+        self.assertEqual(
+            cleaned,
+            "CAPÍTULO 4 — SISTEMAS\nLos modelos “híbridos” operan con alta eficiencia.",
+        )
+
+    def test_multiline_shell_commands_with_backslash(self) -> None:
+        raw = (
+            "Para ajustar el kernel ejecute:\n\n"
+            "    sudo sysctl -w vm.max_map_count=262144 && \\\n"
+            "        journalctl -u docker.service --no-pager"
+        )
+        cleaned, changed = clean_pdf_text(raw)
+        # El bloque de comando debe conservar sus 4 y 8 espacios y su salto de línea tras '\'
+        self.assertIn(
+            "    sudo sysctl -w vm.max_map_count=262144 && \\\n"
+            "        journalctl -u docker.service --no-pager",
+            cleaned,
+        )
+
+    def test_table_empty_middle_cell_alignment(self) -> None:
+        raw = (
+            "Concepto                  2024        2025        2026 (Est.)\n"
+            "Ingresos Operativos       $45,000     $52,000     $61,000\n"
+            "Gastos Extraordinarios    $8,500                  $12,000"
+        )
+        cleaned, changed = clean_pdf_text(raw)
+        self.assertTrue(changed)
+        self.assertEqual(
+            cleaned,
+            "Concepto\t2024\t2025\t2026 (Est.)\n"
+            "Ingresos Operativos\t$45,000\t$52,000\t$61,000\n"
+            "Gastos Extraordinarios\t$8,500\t\t$12,000",
+        )
+
+    def test_nested_list_three_levels_indentation(self) -> None:
+        raw = (
+            "1. Arquitectura multi-\nthreaded de alto rendimiento:\n"
+            "a) Procesamiento par-\nticionado por nodos:\n"
+            "- Mecanismo de health-\ncheck activo.\n"
+            "- Entrega con garantía exactly-\nonce."
+        )
+        cleaned, changed = clean_pdf_text(raw)
+        self.assertTrue(changed)
+        self.assertEqual(
+            cleaned,
+            "1. Arquitectura multi-threaded de alto rendimiento:\n"
+            "    a) Procesamiento particionado por nodos:\n"
+            "        - Mecanismo de health-check activo.\n"
+            "        - Entrega con garantía exactly-once.",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

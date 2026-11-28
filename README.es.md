@@ -8,13 +8,13 @@ Daemon ligero en segundo plano para Windows con icono en la bandeja del sistema 
 
 - **Unión inteligente de palabras partidas (`clean_pdf_text`):** Reconstruye palabras cortadas por guion tanto en minúsculas como en mayúsculas (`morato-\nrio` -> `moratorio`, `PENALIZA-\nCIONES` -> `PENALIZACIONES`), incluso cuando el corte ocurre entre saltos de página o columna.
 - **Conservación de guiones válidos:** Mantiene intactos los guiones en URLs, dominios, correos electrónicos, flags de terminal (`--enable-mpfr-strict`), códigos alfanuméricos (`B-14`, `RTX-9000`), rangos numéricos (`25-52`) y prefijos compuestos (`líquido-aire`).
-- **Normalización de ligaduras y espaciado:** Expande ligaduras tipográficas Unicode (`ﬁ`, `ﬂ`, `ﬀ`, `ﬃ`, `ﬄ`, `ﬅ`, `ﬆ`), resuelve guiones suaves (`\u00ad`), convierte tabuladores en espacios fuera de tablas o código y colapsa texto con *tracking* expandido (`A N Á L I S I S` -> `ANÁLISIS`).
+- **Normalización de ligaduras, Mojibake y espaciado:** Repara codificación UTF-8/Windows-1252 corrupta (`CAPÃ TULO` -> `CAPÍTULO`, `â€œhÃbridosâ€` -> `“híbridos”`, `PÃ¡g.` -> `Pág.`), expande ligaduras tipográficas Unicode (`ﬁ`, `ﬂ`, `ﬀ`, `ﬃ`, `ﬄ`, `ﬅ`, `ﬆ`), resuelve guiones suaves (`\u00ad`), convierte tabuladores en espacios fuera de tablas o código y colapsa texto con *tracking* expandido (`A N Á L I S I S` -> `ANÁLISIS`).
 - **Filtrado de encabezados, pies y divisores:** Descarta marcadores repetitivos de página (`Página X de Y`, `Page X of Y`, `ISSN`, `DOI:`, `Folio Notarial`) y líneas divisorias (`---`, `— — —`) incrustadas en la selección.
 - **Preservación de estructura:**
-  - Mantiene saltos de párrafo reales (`\n\n`), listas con viñetas, numeradas o incisos (`•`, `1.`, `a)`) y notas al pie (`¹`, `[1]`).
+  - Mantiene saltos de párrafo reales (`\n\n`), listas con viñetas, numeradas o incisos (`•`, `1.`, `a)`), notas al pie (`¹`, `[1]`) y sangría jerárquica (`0`, `4` y `8` espacios) en listas anidadas multinivel (`1.` -> `a)` -> `-`).
   - Separa títulos numerados o en mayúsculas del primer párrafo.
-  - Detecta filas tabulares con columnas alineadas y las convierte a formato separado por tabuladores (`\t`).
-  - Deja intactos los bloques de código fuente.
+  - Detecta filas tabulares con columnas alineadas, conserva celdas vacías intermedias por posición horizontal de columna (`\t\t`) y las convierte a formato separado por tabuladores (`\t`).
+  - Deja intactos los bloques de código fuente y comandos de terminal multilínea (`sudo`, `docker`, `journalctl`, líneas terminadas en `\`).
 - **Control en la bandeja del sistema (`ClipboardCleanerDaemon`):** Se ejecuta de forma silenciosa con `pythonw` y ofrece menú en el tray para alternar entre **Activo**, **Pausar** y **Salir**.
 
 ## Stack

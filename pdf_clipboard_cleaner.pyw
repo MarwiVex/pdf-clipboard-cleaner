@@ -64,7 +64,8 @@ _CAPTION_OR_SECTION_RE = re.compile(
 )
 _COMPOUND_PREFIX_RE = re.compile(
     r"\b(?:l[íi]quido|te[óo]rico|f[íi]sico|químico|m[ée]dico|jur[íi]dico|econ[óo]mico|"
-    r"pol[íi]tico|hist[óo]rico|t[ée]cnico|socio|costo|norte|sur|este|oeste|post|pre|anti|ex|vice|sub)-$",
+    r"pol[íi]tico|hist[óo]rico|t[ée]cnico|socio|costo|norte|sur|este|oeste|post|pre|anti|ex|vice|sub|"
+    r"multi|health|exactly|single|double|cross|self|non|well|high|low|full|real|read|write|client|server|peer|zero)-$",
     re.IGNORECASE,
 )
 _PROSE_STOPWORDS = {
@@ -76,11 +77,64 @@ _PROSE_STOPWORDS = {
     "or", "with", "on", "at", "by", "from", "as", "is", "are", "pp.", "p.",
     "vol.", "no.", "ed.", "et", "al.", "fig.", "eq.",
 }
+_SHELL_CMD_RE = re.compile(
+    r"^\s*(?:[$#>]\s+)?(?:sudo|git|docker|kubectl|pip3?|uv|npm|npx|yarn|pnpm|curl|wget|"
+    r"systemctl|journalctl|apt(?:-get)?|brew|chmod|chown|export|ssh|scp|tar|make|cmake|gcc|g\+\+|pytest|powershell|pwsh)\b"
+)
 _CODE_LINE_RE = re.compile(
     r"(?:^\s*(?:def |class |import |from \S+ import |function |const |let |var |return |#include\b|public |private |protected ))|"
-    r"(?:[{};]\s*$)|(?:=>)|(?:^\s*[a-zA-Z_]\w*\s*(?:=|\+=|-=|\*=)\s*[^=])|"
+    r"(?:^\s*(?:[$#>]\s+)?(?:sudo|git|docker|kubectl|pip3?|uv|npm|npx|yarn|pnpm|curl|wget|systemctl|journalctl|apt(?:-get)?|brew|chmod|chown|export|ssh|scp|tar|make|cmake|gcc|g\+\+|pytest|powershell|pwsh)\b)|"
+    r"(?:[{};]\s*$)|(?:\\\s*$)|(?:=>)|(?:^\s*[a-zA-Z_]\w*\s*(?:=|\+=|-=|\*=)\s*[^=])|"
     r"(?:^\s*(?:if|elif|else|for|while|try|except|with)\b.*:\s*$)"
 )
+
+
+def _build_mojibake_map() -> dict[str, str]:
+    """Construye tabla de secuencias UTF-8 mal decodificadas como CP1252/Latin-1."""
+    mapping: dict[str, str] = {
+        "â€œ": "“",
+        "â€\x9d": "”",
+        "â€”": "—",
+        "â€“": "–",
+        "â€˜": "‘",
+        "â€™": "’",
+        "â€¦": "…",
+        "â€¢": "•",
+        "Ã\xad": "í",
+        "Ã\x8d": "Í",
+    }
+    for codepoint in range(0x00A0, 0x0100):
+        ch = chr(codepoint)
+        utf8_bytes = ch.encode("utf-8")
+        try:
+            garbled = utf8_bytes.decode("cp1252")
+            if len(garbled) >= 2:
+                mapping[garbled] = ch
+        except UnicodeDecodeError:
+            pass
+    return mapping
+
+
+_MOJIBAKE_MAP = _build_mojibake_map()
+_MOJIBAKE_SIGNAL_RE = re.compile(r"(?:Ã.|Â[\xa0-\xff]|â€|(?<=[A-ZÁÉÍÓÚÑ])Ã (?=[A-ZÁÉÍÓÚÑ]{2,})|(?<=[A-Za-záéíóúñ])Ã(?=[a-záéíóúñ]))")
+
+
+def _fix_mojibake(text: str) -> str:
+    """Repara texto UTF-8 decodificado erróneamente como Windows-1252/Latin-1 (incluyendo bytes truncados)."""
+    if "Ã" not in text and "Â" not in text and "â€" not in text:
+        return text
+    fixed = text
+    # Reemplazar primero secuencias de 3 caracteres (puntuación tipográfica â€œ, â€”, etc.) y luego de 2 caracteres
+    for bad in sorted(_MOJIBAKE_MAP, key=len, reverse=True):
+        if bad in fixed:
+            fixed = fixed.replace(bad, _MOJIBAKE_MAP[bad])
+    # Comilla de cierre truncada: â€ seguida de fin de palabra/espacio/puntuación (cuando se perdió \x9d)
+    fixed = re.sub(r"(?<=\S)â€(?=\s|[.,;:!?)}\]]|$)", "”", fixed)
+    # 'Í' mayúscula cuyo segundo byte (\x8d) fue convertido en espacio dentro de una palabra en mayúsculas (ej. 'CAPÃ TULO')
+    fixed = re.sub(r"(?<=[A-ZÁÉÍÓÚÜÑ])Ã (?=[A-ZÁÉÍÓÚÜÑ]{2,})", "Í", fixed)
+    # 'í' minúscula cuyo segundo byte (\xad soft-hyphen) fue eliminado al copiar (ej. 'hÃbridos', 'BoletÃn')
+    fixed = re.sub(r"(?<=[A-Za-záéíóúüñ])Ã(?=[a-záéíóúüñ])", "í", fixed)
+    return fixed
 
 
 def _is_code_block(lines: list[str]) -> bool:
@@ -142,8 +196,23 @@ def _is_valid_table_cells(cols: list[str], max_words_per_cell: int = 6, max_avg_
     return True
 
 
-def _split_table_columns(raw_line: str) -> list[str] | None:
-    """Si la línea tiene estructura real de columnas tabulares (y no prosa justificada), retorna sus celdas."""
+_LVL1_LIST_RE = re.compile(r"^(?:\d+(?:\.\d+)*[.)]|\(\d+\))\s+")
+_LVL2_LIST_RE = re.compile(r"^(?:[a-zA-Z][.)]|\([a-zA-Z]\))\s+")
+_LVL3_LIST_RE = re.compile(r"^[-*•●◦▪▫‣⁃–—]\s+")
+
+
+def _is_indented_code_line(raw_line: str) -> bool:
+    """Detecta una línea individual de código o comando de terminal indentada con 4+ espacios o tabulador."""
+    if not re.match(r"^(?:\s{4,}|\t)", raw_line):
+        return False
+    stripped = raw_line.strip()
+    if _LIST_ITEM_RE.match(stripped):
+        return False
+    return bool(_CODE_LINE_RE.search(raw_line) or _SHELL_CMD_RE.match(raw_line))
+
+
+def _split_table_columns_with_spans(raw_line: str) -> list[tuple[str, int]] | None:
+    """Si la línea tiene estructura real de columnas tabulares, retorna [(texto_celda, posicion_inicio)]."""
     stripped = raw_line.strip()
     if (
         not stripped
@@ -151,46 +220,100 @@ def _split_table_columns(raw_line: str) -> list[str] | None:
         or _TRACKING_RE.search(stripped)
         or _LIST_ITEM_RE.match(stripped)
         or _is_uppercase_heading(stripped)
-        or stripped.endswith("-")
+        or _is_indented_code_line(raw_line)
+        or stripped.endswith(("-", "\\"))
     ):
         return None
 
     # Caso 1: Separación estándar de tabla (3+ espacios o tabulador)
-    cols = [re.sub(r"[ \t]{2,}", " ", c.strip()) for c in re.split(r" {3,}|\t+", stripped) if c.strip()]
-    if _is_valid_table_cells(cols):
-        word_counts = [len(c.split()) for c in cols]
-        has_numeric_or_symbol = any(re.search(r"[\d=<>%$+-]", c) for c in cols)
-        if all(w == 1 for w in word_counts) and not has_numeric_or_symbol and len(cols) >= 4:
-            cap_ratio = sum(1 for c in cols if c[0].isupper()) / len(cols)
-            if cap_ratio >= 0.75:
-                return cols
-        else:
-            return cols
+    if "\t" in stripped:
+        cols = [re.sub(r"[ \t]{2,}", " ", c.strip()) for c in stripped.split("\t")]
+        non_empty = [c for c in cols if c]
+        if _is_valid_table_cells(non_empty):
+            return [(c, idx) for idx, c in enumerate(cols)]
+    else:
+        spans = [
+            (re.sub(r" {2,}", " ", m.group(0).strip()), m.start())
+            for m in re.finditer(r"\S+(?: {1,2}\S+)*", stripped)
+        ]
+        cols = [c for c, _ in spans if c]
+        if _is_valid_table_cells(cols):
+            word_counts = [len(c.split()) for c in cols]
+            has_numeric_or_symbol = any(re.search(r"[\d=<>%$+-]", c) for c in cols)
+            if all(w == 1 for w in word_counts) and not has_numeric_or_symbol and len(cols) >= 4:
+                cap_ratio = sum(1 for c in cols if c[0].isupper()) / len(cols)
+                if cap_ratio >= 0.75:
+                    return spans
+            else:
+                return spans
 
-    # Caso 2: Fallback a separación muy ancha (6+ espacios o tabulador), ej. bloques de firmas con 3 espacios entre palabras
-    if re.search(r" {6,}|\t+", stripped):
-        wide_cols = [re.sub(r"[ \t]{2,}", " ", c.strip()) for c in re.split(r" {6,}|\t+", stripped) if c.strip()]
+    # Caso 2: Fallback a separación muy ancha (6+ espacios), ej. bloques de firmas con 3 espacios entre palabras
+    if re.search(r" {6,}", stripped):
+        wide_spans = [
+            (re.sub(r"[ \t]{2,}", " ", m.group(0).strip()), m.start())
+            for m in re.finditer(r"\S+(?: {1,5}\S+)*", stripped)
+        ]
+        wide_cols = [c for c, _ in wide_spans if c]
         if _is_valid_table_cells(wide_cols, max_words_per_cell=6, max_avg_words=4.5):
-            return wide_cols
+            return wide_spans
 
     return None
 
 
 def _detect_table_lines(raw_lines: list[str]) -> dict[int, list[str]]:
-    """Identifica índices de líneas que forman una tabla o bloque de firmas real y devuelve sus columnas."""
-    candidates: dict[int, list[str]] = {}
+    """Identifica índices de líneas que forman una tabla o bloque de firmas y alinea celdas vacías por columna."""
+    candidates: dict[int, list[tuple[str, int]]] = {}
     for i, ln in enumerate(raw_lines):
-        cols = _split_table_columns(ln)
-        if cols is not None:
-            candidates[i] = cols
+        spans = _split_table_columns_with_spans(ln)
+        if spans is not None:
+            candidates[i] = spans
     if not candidates:
         return {}
-    confirmed: dict[int, list[str]] = {}
-    for i, cols in candidates.items():
-        # Confirmar si es adyacente a otra fila candidata, tiene >= 3 columnas, o es un bloque con separación ancha (6+ espacios)
-        if (i - 1) in candidates or (i + 1) in candidates or len(cols) >= 3 or re.search(r" {6,}|\t+", raw_lines[i].strip()):
-            confirmed[i] = cols
-    return confirmed
+
+    confirmed_indices: list[int] = []
+    for i in sorted(candidates):
+        spans = candidates[i]
+        if (i - 1) in candidates or (i + 1) in candidates or len(spans) >= 3 or re.search(r" {6,}|\t+", raw_lines[i].strip()):
+            confirmed_indices.append(i)
+
+    if not confirmed_indices:
+        return {}
+
+    # Agrupar filas contiguas para alinear celdas vacías respecto al encabezado de la tabla
+    blocks: list[list[int]] = []
+    for idx in confirmed_indices:
+        if not blocks or idx != blocks[-1][-1] + 1:
+            blocks.append([idx])
+        else:
+            blocks[-1].append(idx)
+
+    result: dict[int, list[str]] = {}
+    for block in blocks:
+        max_cols = max(len(candidates[i]) for i in block)
+        ref_idx = next((i for i in block if len(candidates[i]) == max_cols), block[0])
+        ref_starts = [pos for _, pos in candidates[ref_idx]]
+
+        for i in block:
+            spans = candidates[i]
+            if len(block) >= 2 and max_cols >= 3 and len(spans) < max_cols and "\t" not in raw_lines[i]:
+                aligned = [""] * max_cols
+                min_col = 0
+                for cell_idx, (cell_text, pos) in enumerate(spans):
+                    remaining_cells = len(spans) - cell_idx - 1
+                    max_col = max_cols - remaining_cells - 1
+                    if cell_idx == 0 and pos == 0:
+                        best_col = 0
+                    else:
+                        best_col = min(
+                            range(min_col, max_col + 1),
+                            key=lambda c: abs(pos - ref_starts[c]),
+                        )
+                    aligned[best_col] = cell_text
+                    min_col = best_col + 1
+                result[i] = aligned
+            else:
+                result[i] = [c for c, _ in spans]
+    return result
 
 
 def _collapse_tracking(text: str) -> str:
@@ -296,6 +419,51 @@ def _apply_join(prev: str, ln: str, mode: str) -> str:
     return f"{prev} {ln}"
 
 
+def _apply_nested_list_indentation(paragraphs: list[str]) -> list[str]:
+    """Aplica sangría jerárquica (0, 4 y 8 espacios) cuando detecta listas multinivel (1. -> a) -> -)."""
+    has_lvl1 = False
+    has_lvl2 = False
+    out_paragraphs: list[str] = []
+    for para in paragraphs:
+        lines = para.split("\n")
+        if _is_code_block(lines):
+            out_paragraphs.append(para)
+            continue
+        new_lines: list[str] = []
+        for ln in lines:
+            if "\t" in ln or re.match(r"^(?:\s{4,}|\t)", ln):
+                new_lines.append(ln)
+                continue
+            stripped = ln.strip()
+            if _is_uppercase_heading(stripped):
+                has_lvl1 = False
+                has_lvl2 = False
+                new_lines.append(stripped)
+            elif _LVL1_LIST_RE.match(stripped):
+                has_lvl1 = True
+                has_lvl2 = False
+                new_lines.append(stripped)
+            elif _LVL2_LIST_RE.match(stripped):
+                if has_lvl1:
+                    has_lvl2 = True
+                    new_lines.append("    " + stripped)
+                else:
+                    new_lines.append(stripped)
+            elif _LVL3_LIST_RE.match(stripped):
+                if has_lvl1 and has_lvl2:
+                    new_lines.append("        " + stripped)
+                elif has_lvl1:
+                    new_lines.append("    " + stripped)
+                else:
+                    new_lines.append(stripped)
+            else:
+                has_lvl1 = False
+                has_lvl2 = False
+                new_lines.append(stripped)
+        out_paragraphs.append("\n".join(new_lines))
+    return out_paragraphs
+
+
 def clean_pdf_text(text: str) -> tuple[str, bool]:
     """Limpia texto copiado de PDFs conservando párrafos reales, listas, tablas y bloques de código.
 
@@ -307,14 +475,16 @@ def clean_pdf_text(text: str) -> tuple[str, bool]:
         and "\t" not in text
         and not _LIGATURES_RE.search(text)
         and not _TRACKING_RE.search(text)
+        and not _MOJIBAKE_SIGNAL_RE.search(text)
     ):
         return text, False
 
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n")
+    raw_normalized = text.replace("\r\n", "\n").replace("\r", "\n").replace("\x0c", "\n")
+    normalized = _fix_mojibake(raw_normalized)
     paragraphs = re.split(r"\n[ \t]*\n+", normalized)
 
     # Verificar si hay al menos una señal clara de texto de PDF antes de modificar nada
-    total_broken_signals = 0
+    total_broken_signals = 1 if normalized != raw_normalized else 0
     for para in paragraphs:
         lines = [ln for ln in para.split("\n") if ln.strip()]
         if _is_code_block(lines):
@@ -328,6 +498,8 @@ def clean_pdf_text(text: str) -> tuple[str, bool]:
         for idx, ln in enumerate(lines):
             if _PAGE_HEADER_FOOTER_RE.match(ln) or _DIVIDER_LINE_RE.match(ln):
                 total_broken_signals += 1
+            elif _is_indented_code_line(ln):
+                filtered_lines.append(ln.rstrip())
             else:
                 if "\t" in ln or re.search(r" {2,}", ln.strip()):
                     total_broken_signals += 1
@@ -357,7 +529,18 @@ def clean_pdf_text(text: str) -> tuple[str, bool]:
 
         table_map = _detect_table_lines(kept_lines)
         merged_lines: list[str] = []
+        prev_was_code_line = False
         for idx, raw_ln in enumerate(kept_lines):
+            is_code_ln = idx not in table_map and (
+                _is_indented_code_line(raw_ln)
+                or (prev_was_code_line and re.match(r"^(?:\s{4,}|\t)", raw_ln) and not _LIST_ITEM_RE.match(raw_ln))
+            )
+            if is_code_ln:
+                merged_lines.append(raw_ln.rstrip())
+                prev_was_code_line = True
+                continue
+            prev_was_code_line = False
+
             ln = _normalize_pdf_line(raw_ln, table_cols=table_map.get(idx))
             if not ln:
                 continue
@@ -366,6 +549,10 @@ def clean_pdf_text(text: str) -> tuple[str, bool]:
                 continue
 
             prev = merged_lines[-1]
+            if re.match(r"^(?:\s{4,}|\t)", prev) or prev.rstrip().endswith("\\"):
+                merged_lines.append(ln)
+                continue
+
             mode = _join_mode(prev, ln)
             if mode != "none":
                 merged_lines[-1] = _apply_join(prev, ln, mode)
@@ -400,8 +587,9 @@ def clean_pdf_text(text: str) -> tuple[str, bool]:
                 continue
         final_paragraphs.append(para_text)
 
+    final_paragraphs = _apply_nested_list_indentation(final_paragraphs)
     result = "\n\n".join(final_paragraphs)
-    if result == normalized:
+    if result == raw_normalized:
         return text, False
     return result, True
 
